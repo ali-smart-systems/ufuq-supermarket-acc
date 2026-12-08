@@ -209,6 +209,59 @@ class TransactionWithAccounts {
   final String creditAccountName;
 }
 
+class StatementEntry {
+  const StatementEntry({
+    required this.movement,
+    required this.isCharge,
+    required this.amountInAccountCurrency,
+    required this.signedAmount,
+    required this.runningBalanceAfter,
+  });
+
+  final TransactionWithAccounts movement;
+
+  /// true = دين على الزبون أو فاتورة شراء من المورد (يزيد الرصيد)
+  /// false = دفعة / تحصيل / سداد (ينقص الرصيد)
+  final bool isCharge;
+
+  /// قيمة الحركة بعملة حساب الزبون/المورد
+  final double amountInAccountCurrency;
+
+  /// القيمة بإشارتها (+ للدين/الفاتورة، - للدفعة/السداد)
+  final double signedAmount;
+
+  /// الرصيد التراكمي المتبقي بعد هذه الحركة مباشرة
+  final double runningBalanceAfter;
+}
+
+class AccountStatementData {
+  const AccountStatementData({
+    required this.account,
+    required this.currencySymbol,
+    required this.currentBalance,
+    required this.totalCharges,
+    required this.totalPayments,
+    required this.entriesChronological,
+  });
+
+  final Account account;
+  final String currencySymbol;
+
+  /// الرصيد النهائي الحالي:
+  /// للزبون: موجب = باقي عليه لكم | سالب = له رصيد عندكم
+  /// للمورد: موجب = له رصيد عندكم | سالب = باقي لكم عليه
+  final double currentBalance;
+
+  /// إجمالي الديون (للزبون) أو إجمالي الفواتير (للمورد)
+  final double totalCharges;
+
+  /// إجمالي التحصيلات (للزبون) أو إجمالي المدفوعات (للمورد)
+  final double totalPayments;
+
+  /// الحركات مرتبة زمنياً من الأقدم للأحدث مع الرصيد التراكمي الدقيق بعد كل حركة
+  final List<StatementEntry> entriesChronological;
+}
+
 class DashboardSummary {
   const DashboardSummary({
     required this.baseCurrencyCode,
@@ -859,6 +912,113 @@ class AppDatabase extends _$AppDatabase {
         );
       }).toList();
     });
+  }
+
+  /// متابعة كشف حساب تفصيلي لحظي لزبون أو مورد مع احتساب الرصيد التراكمي بعد كل حركة
+  Stream<AccountStatementData?> watchAccountStatement(String accountId) {
+    return customSelect(
+      '''
+      SELECT id FROM accounts WHERE id = ?
+      UNION ALL
+      SELECT id FROM transactions
+      WHERE deleted_at IS NULL
+        AND (debit_account_id = ? OR credit_account_id = ?)
+      LIMIT 1
+      ''',
+      variables: [
+        Variable.withString(accountId),
+        Variable.withString(accountId),
+        Variable.withString(accountId),
+      ],
+      readsFrom: {accounts, transactions, currencies},
+    ).watch().asyncMap((_) => getAccountStatement(accountId));
+  }
+
+  /// جلب كشف الحساب التفصيلي مع احتساب الرصيد التراكمي من الأقدم إلى الأحدث
+  Future<AccountStatementData?> getAccountStatement(String accountId) async {
+    final account = await (select(accounts)
+          ..where((a) => a.id.equals(accountId)))
+        .getSingleOrNull();
+    if (account == null) return null;
+
+    final currency = await (select(currencies)
+          ..where((c) => c.code.equals(account.currencyCode)))
+        .getSingleOrNull();
+    final currencySymbol = currency?.symbol.isNotEmpty == true
+        ? currency!.symbol
+        : account.currencyCode;
+    final accRate =
+        (currency != null && currency.exchangeRate > 0) ? currency.exchangeRate : 1.0;
+
+    final rows = await customSelect(
+      '''
+      SELECT
+        t.*,
+        COALESCE(da.name, 'حساب غير معروف') AS debit_account_name,
+        COALESCE(ca.name, 'حساب غير معروف') AS credit_account_name
+      FROM transactions t
+      LEFT JOIN accounts da ON da.id = t.debit_account_id
+      LEFT JOIN accounts ca ON ca.id = t.credit_account_id
+      WHERE t.deleted_at IS NULL
+        AND (t.debit_account_id = ? OR t.credit_account_id = ?)
+      ORDER BY t.tx_date ASC, t.created_at ASC, t.id ASC
+      ''',
+      variables: [
+        Variable.withString(accountId),
+        Variable.withString(accountId),
+      ],
+      readsFrom: {transactions, accounts},
+    ).get();
+
+    final isDebitNormal = AccountTypes.isDebitNormal(account.accountType);
+    double running = 0.0;
+    double totalCharges = 0.0;
+    double totalPayments = 0.0;
+    final entries = <StatementEntry>[];
+
+    for (final row in rows) {
+      final tx = transactions.map(row.data);
+      final movement = TransactionWithAccounts(
+        transaction: tx,
+        debitAccountName: row.read<String>('debit_account_name'),
+        creditAccountName: row.read<String>('credit_account_name'),
+      );
+
+      final amountInAcc = tx.currencyCode == account.currencyCode
+          ? tx.amount
+          : (tx.amount * tx.exchangeRate) / accRate;
+
+      final isCharge = isDebitNormal
+          ? (tx.debitAccountId == account.id)
+          : (tx.creditAccountId == account.id);
+
+      final signed = isCharge ? amountInAcc : -amountInAcc;
+      if (isCharge) {
+        totalCharges += amountInAcc;
+      } else {
+        totalPayments += amountInAcc;
+      }
+      running += signed;
+
+      entries.add(
+        StatementEntry(
+          movement: movement,
+          isCharge: isCharge,
+          amountInAccountCurrency: amountInAcc,
+          signedAmount: signed,
+          runningBalanceAfter: running,
+        ),
+      );
+    }
+
+    return AccountStatementData(
+      account: account,
+      currencySymbol: currencySymbol,
+      currentBalance: running,
+      totalCharges: totalCharges,
+      totalPayments: totalPayments,
+      entriesChronological: entries,
+    );
   }
 
   Future<int> getPendingSyncCount() async {

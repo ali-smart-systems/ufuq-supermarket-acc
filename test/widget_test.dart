@@ -1,6 +1,7 @@
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ufuq_grocery_acc/data/local/database.dart';
+import 'package:ufuq_grocery_acc/ui/person_statement_screen.dart';
 
 void main() {
   late AppDatabase db;
@@ -15,7 +16,6 @@ void main() {
   });
 
   test('auto-seeds base currency and essential accounts idempotently', () async {
-    // Calling ensureDefaultDataIfEmpty twice must not duplicate accounts
     await db.ensureDefaultDataIfEmpty();
 
     final base = await db.getBaseCurrency();
@@ -53,42 +53,31 @@ void main() {
       phone: '0557654321',
     );
 
-    // 1. دخل اليوم (كاش): +500 للدرج
     await db.recordDailySale(
       amount: 500,
       cashOrBankAccountId: cash.id,
       revenueAccountId: sales.id,
     );
-
-    // 2. سجّل دين على زبون: +200 على الزبون
     await db.recordCreditSale(
       amount: 200,
       customerAccountId: customerId,
       revenueAccountId: sales.id,
     );
-
-    // 3. استلمت من زبون 75 إلى البنك: +75 بنك، يتبقى 125 على الزبون
     await db.recordCustomerPayment(
       amount: 75,
       customerAccountId: customerId,
       cashOrBankAccountId: bank.id,
     );
-
-    // 4. اشتريت بضاعة دين للمورد 300: +300 للمورد
     await db.recordCreditPurchase(
       amount: 300,
       purchaseAccountId: purchases.id,
       supplierAccountId: supplierId,
     );
-
-    // 5. سددت للمورد 100 من الدرج: -100 من الدرج، يتبقى 200 للمورد
     await db.recordSupplierPayment(
       amount: 100,
       supplierAccountId: supplierId,
       cashOrBankAccountId: cash.id,
     );
-
-    // 6. صرفت مصروف كهرباء 50 من الدرج: -50 من الدرج
     await db.recordExpense(
       amount: 50,
       expenseAccountId: expenses.id,
@@ -101,12 +90,6 @@ void main() {
     expect(await db.getAccountBalance(customerId), closeTo(125.0, 0.001));
     expect(await db.getAccountBalance(supplierId), closeTo(200.0, 0.001));
 
-    final customerStatement = await db.watchAccountTransactions(customerId).first;
-    expect(customerStatement.length, 2);
-
-    final supplierStatement = await db.watchAccountTransactions(supplierId).first;
-    expect(supplierStatement.length, 2);
-
     final summary = await db.watchDashboardSummary().first;
     expect(summary.cashTotal, closeTo(350.0, 0.001));
     expect(summary.bankTotal, closeTo(75.0, 0.001));
@@ -115,5 +98,128 @@ void main() {
     expect(summary.todaySales, closeTo(700.0, 0.001));
     expect(summary.todayExpenses, closeTo(50.0, 0.001));
     expect(summary.pendingSyncCount, greaterThan(0));
+  });
+
+  test('detailed statement calculates running balances, filters, and share text cleanly', () async {
+    final cash = await db.getOrCreateMainCashAccount();
+    final sales = await db.getOrCreateSalesAccount();
+    final purchases = await db.getOrCreatePurchasesAccount();
+
+    final customerId = await db.createAccount(
+      name: 'أبو خالد',
+      accountType: AccountTypes.customer,
+      phone: '0509988776',
+    );
+    final supplierId = await db.createAccount(
+      name: 'مؤسسة التموين',
+      accountType: AccountTypes.supplier,
+      phone: '0551122334',
+    );
+
+    final now = DateTime(2026, 12, 8, 12, 0);
+    final oldDate = DateTime(2026, 11, 1, 10, 0);
+    final yesterday = DateTime(2026, 12, 7, 15, 0);
+
+    // Customer movements chronologically: +200 -> +100 (300) -> -120 (180) -> -200 (-20)
+    await db.recordCreditSale(
+      amount: 200,
+      customerAccountId: customerId,
+      revenueAccountId: sales.id,
+      txDate: oldDate,
+      description: 'مقاضي الشهر الماضي',
+    );
+    await db.recordCreditSale(
+      amount: 100,
+      customerAccountId: customerId,
+      revenueAccountId: sales.id,
+      txDate: yesterday,
+      description: 'مقاضي أمس',
+    );
+    await db.recordCustomerPayment(
+      amount: 120,
+      customerAccountId: customerId,
+      cashOrBankAccountId: cash.id,
+      txDate: now,
+      description: 'دفعة نقدية',
+    );
+
+    final custStatement = await db.watchAccountStatement(customerId).first;
+    expect(custStatement, isNotNull);
+    expect(custStatement!.totalCharges, closeTo(300.0, 0.001));
+    expect(custStatement.totalPayments, closeTo(120.0, 0.001));
+    expect(custStatement.currentBalance, closeTo(180.0, 0.001));
+    expect(
+      statementBalanceStatusLabel(
+        isCustomer: true,
+        balance: custStatement.currentBalance,
+      ),
+      'باقي عليه لكم',
+    );
+    expect(custStatement.entriesChronological.length, 3);
+    expect(
+      custStatement.entriesChronological.map((e) => e.runningBalanceAfter),
+      [closeTo(200.0, 0.001), closeTo(300.0, 0.001), closeTo(180.0, 0.001)],
+    );
+
+    // Filtering to "payments only" keeps true running balance (180.0)
+    final paymentsOnly = filterStatementEntries(
+      custStatement.entriesChronological,
+      typeFilter: StatementTypeFilter.payments,
+      periodFilter: StatementPeriodFilter.today,
+      newestFirst: true,
+      now: now,
+    );
+    expect(paymentsOnly.length, 1);
+    expect(paymentsOnly.first.runningBalanceAfter, closeTo(180.0, 0.001));
+
+    // Customer overpayment flips status to "له رصيد عندكم"
+    expect(
+      statementBalanceStatusLabel(isCustomer: true, balance: -20.0),
+      'له رصيد عندكم',
+    );
+
+    // Supplier movements: +500 (له رصيد عندكم) -> -550 (-50 => باقي لكم عليه)
+    await db.recordCreditPurchase(
+      amount: 500,
+      purchaseAccountId: purchases.id,
+      supplierAccountId: supplierId,
+      txDate: yesterday,
+      description: 'فاتورة مشروبات',
+    );
+    await db.recordSupplierPayment(
+      amount: 550,
+      supplierAccountId: supplierId,
+      cashOrBankAccountId: cash.id,
+      txDate: now,
+      description: 'دفعة زيادة',
+    );
+
+    final supStatement = await db.getAccountStatement(supplierId);
+    expect(supStatement, isNotNull);
+    expect(supStatement!.totalCharges, closeTo(500.0, 0.001));
+    expect(supStatement.totalPayments, closeTo(550.0, 0.001));
+    expect(supStatement.currentBalance, closeTo(-50.0, 0.001));
+    expect(
+      statementBalanceStatusLabel(
+        isCustomer: false,
+        balance: supStatement.currentBalance,
+      ),
+      'باقي لكم عليه',
+    );
+    expect(
+      statementBalanceStatusLabel(isCustomer: false, balance: 500.0),
+      'له رصيد عندكم',
+    );
+
+    // Verify generated Arabic share text has everyday wording and zero accounting jargon
+    final shareText = buildArabicStatementText(custStatement, now: now);
+    expect(shareText, contains('أبو خالد'));
+    expect(shareText, contains('0509988776'));
+    expect(shareText, contains('باقي عليه لكم'));
+    expect(shareText, contains('بيع آجل'));
+    expect(shareText, contains('سداد من الزبون'));
+    expect(shareText, isNot(contains('مدين')));
+    expect(shareText, isNot(contains('دائن')));
+    expect(shareText, isNot(contains('قيد')));
   });
 }

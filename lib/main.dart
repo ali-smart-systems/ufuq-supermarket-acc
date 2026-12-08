@@ -8,6 +8,7 @@ import 'package:supabase_flutter/supabase_flutter.dart';
 import 'data/local/database.dart';
 import 'services/sync_service.dart';
 import 'ui/owner_dialogs.dart';
+import 'ui/person_statement_screen.dart';
 
 const String _supabaseUrl = 'https://hlsifakiswxttpjwvzsb.supabase.co';
 const String _supabasePublishableKey =
@@ -666,6 +667,7 @@ class _DashboardShellState extends State<DashboardShell> {
       ),
       _PeopleTab(
         db: widget.db,
+        syncService: widget.syncService,
         accountType: AccountTypes.customer,
         onAddPerson: () => _openQuickAddPerson(AccountTypes.customer),
         onPrimaryAction: (entry) =>
@@ -675,6 +677,7 @@ class _DashboardShellState extends State<DashboardShell> {
       ),
       _PeopleTab(
         db: widget.db,
+        syncService: widget.syncService,
         accountType: AccountTypes.supplier,
         onAddPerson: () => _openQuickAddPerson(AccountTypes.supplier),
         onPrimaryAction: (entry) => _openBuyGoods(
@@ -1362,6 +1365,7 @@ class _BigActionsGrid extends StatelessWidget {
 class _PeopleTab extends StatefulWidget {
   const _PeopleTab({
     required this.db,
+    required this.syncService,
     required this.accountType,
     required this.onAddPerson,
     required this.onPrimaryAction,
@@ -1369,6 +1373,7 @@ class _PeopleTab extends StatefulWidget {
   });
 
   final AppDatabase db;
+  final SyncService syncService;
   final String accountType;
   final VoidCallback onAddPerson;
   final void Function(AccountBalance entry) onPrimaryAction;
@@ -1391,19 +1396,15 @@ class _PeopleTabState extends State<_PeopleTab> {
   }
 
   void _openStatement(AccountBalance entry) {
-    showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      showDragHandle: false,
-      backgroundColor: Colors.white,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
-      ),
-      builder: (_) => PersonStatementSheet(
-        db: widget.db,
-        entry: entry,
-        onPrimaryAction: () => widget.onPrimaryAction(entry),
-        onSecondaryAction: () => widget.onSecondaryAction(entry),
+    Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => PersonStatementScreen(
+          db: widget.db,
+          syncService: widget.syncService,
+          accountId: entry.account.id,
+          initialName: entry.account.name,
+          initialAccountType: entry.account.accountType,
+        ),
       ),
     );
   }
@@ -1617,24 +1618,23 @@ class _PeopleTabState extends State<_PeopleTab> {
                                             CrossAxisAlignment.end,
                                         children: [
                                           Text(
-                                            balance > 0
-                                                ? (_isCustomer
-                                                    ? 'عليه'
-                                                    : 'له عليك')
-                                                : 'مسدّد',
+                                            statementBalanceStatusLabel(
+                                              isCustomer: _isCustomer,
+                                              balance: balance,
+                                            ),
                                             style: TextStyle(
                                               fontSize: 11.5,
-                                              color: balance > 0
+                                              color: balance > 0.005
                                                   ? accentColor
                                                   : Colors.teal.shade700,
                                             ),
                                           ),
                                           Text(
-                                            '${balance.toStringAsFixed(2)} ${acc.currencyCode}',
+                                            '${balance.abs().toStringAsFixed(2)} ${acc.currencyCode}',
                                             style: TextStyle(
                                               fontWeight: FontWeight.bold,
                                               fontSize: 16,
-                                              color: balance > 0
+                                              color: balance > 0.005
                                                   ? accentColor
                                                   : Colors.teal.shade700,
                                             ),
