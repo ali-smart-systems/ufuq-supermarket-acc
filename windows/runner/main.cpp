@@ -27,7 +27,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   FlutterWindow window(project);
   Win32Window::Point origin(10, 10);
   Win32Window::Size size(1280, 720);
-  if (!window.Create(L"ufuq_grocery_acc", origin, size)) {
+  if (!window.Create(L"\u062D\u0633\u0627\u0628 \u0628\u0642\u0627\u0644\u062A\u064A", origin, size)) {
     return EXIT_FAILURE;
   }
   window.SetQuitOnClose(true);
